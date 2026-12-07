@@ -24,6 +24,15 @@
         <button class="nav-item" data-filter="failed"><span class="ico" data-icon="alert"></span><span data-i18n="nav.failed"></span><span class="count" data-count="failed"></span></button>
       </nav>
       <div class="sidebar-foot">
+        <label class="after-all">
+          <span class="speed-label" data-i18n="afterAll.label"></span>
+          <select id="afterAll">
+            <option value="none" data-i18n="afterAll.none"></option>
+            <option value="quit" data-i18n="afterAll.quit"></option>
+            <option value="sleep" data-i18n="afterAll.sleep"></option>
+            <option value="shutdown" data-i18n="afterAll.shutdown"></option>
+          </select>
+        </label>
         <div class="speed-card">
           <div class="speed-label" data-i18n="toolbar.totalSpeed"></div>
           <div class="speed-value" id="totalSpeed">0 B/s</div>
@@ -58,6 +67,13 @@
           <button class="btn small" id="updateView" data-i18n="update.view"></button>
           <button class="icon-btn" id="updateClose" data-i18n-title="common.close"><span class="ico" data-icon="x"></span></button>
         </div>
+        <div class="banner info hidden" id="pairBanner" role="status">
+          <span class="ico" data-icon="puzzle"></span>
+          <div data-i18n="pair.bannerText"></div>
+          <button class="btn small" data-store="chrome">Chrome／Edge</button>
+          <button class="btn small" data-store="firefox">Firefox</button>
+          <button class="icon-btn" id="pairClose" data-i18n-title="common.close"><span class="ico" data-icon="x"></span></button>
+        </div>
 
         <div class="task-list" id="taskList" role="list"></div>
         <div class="empty hidden" id="emptyState">
@@ -83,6 +99,21 @@
                 <button class="btn" id="setDirBrowse" data-i18n="common.browse"></button>
               </span>
             </label>
+            <label class="row switch-row">
+              <span class="row-label"><span data-i18n="settings.askLocation"></span><small class="hint" data-i18n="settings.askLocationHint"></small></span>
+              <input type="checkbox" class="switch" id="setAsk">
+            </label>
+            <label class="row" id="tempDirRow">
+              <span class="row-label" data-i18n="settings.tempDir"></span>
+              <span class="row-control folder">
+                <input type="text" id="setTempDir" readonly>
+                <button class="btn" id="setTempDirBrowse" data-i18n="common.browse"></button>
+              </span>
+            </label>
+            <label class="row switch-row">
+              <span class="row-label"><span data-i18n="settings.categorize"></span><small class="hint" data-i18n="settings.categorizeHint"></small></span>
+              <input type="checkbox" class="switch" id="setCategorize">
+            </label>
             <label class="row">
               <span class="row-label"><span data-i18n="settings.connections"></span><small class="hint" id="connHint"></small></span>
               <span class="row-control range">
@@ -101,6 +132,34 @@
             <label class="row">
               <span class="row-label" data-i18n="settings.videoQuality"></span>
               <span class="row-control"><select id="setQuality"></select></span>
+            </label>
+            <label class="row switch-row">
+              <span class="row-label" data-i18n="settings.videoSubs"></span>
+              <input type="checkbox" class="switch" id="setSubs">
+            </label>
+          </section>
+
+          <section class="card">
+            <h2 data-i18n="settings.schedule"></h2>
+            <label class="row switch-row">
+              <span class="row-label"><span data-i18n="settings.scheduleOn"></span><small class="hint" data-i18n="settings.scheduleHint"></small></span>
+              <input type="checkbox" class="switch" id="setSchedOn">
+            </label>
+            <div class="row" id="schedRow">
+              <span class="row-label" data-i18n="settings.timeRange"></span>
+              <span class="row-control"><input type="time" id="setSchedStart">–<input type="time" id="setSchedEnd"></span>
+            </div>
+            <label class="row switch-row">
+              <span class="row-label"><span data-i18n="settings.altSpeedOn"></span><small class="hint" data-i18n="settings.altSpeedHint"></small></span>
+              <input type="checkbox" class="switch" id="setAltOn">
+            </label>
+            <div class="row" id="altRow">
+              <span class="row-label" data-i18n="settings.timeRange"></span>
+              <span class="row-control"><input type="time" id="setAltStart">–<input type="time" id="setAltEnd"></span>
+            </div>
+            <label class="row" id="altLimitRow">
+              <span class="row-label" data-i18n="settings.altSpeedLimit"></span>
+              <span class="row-control unit"><input type="number" id="setAltLimit" min="0" step="100"><em>KB/s</em></span>
             </label>
           </section>
 
@@ -161,6 +220,13 @@
             <h2 data-i18n="settings.extensions"></h2>
             <p class="muted small" id="serverInfo"></p>
             <ul class="clients" id="clientList"></ul>
+            <div class="row">
+              <span class="row-label" data-i18n="settings.getExtension"></span>
+              <span class="row-control">
+                <button class="btn" data-store="chrome">Chrome／Edge</button>
+                <button class="btn" data-store="firefox">Firefox</button>
+              </span>
+            </div>
           </section>
 
           <section class="card">
@@ -194,6 +260,7 @@
         <span data-i18n="add.urls"></span>
         <textarea id="addUrls" rows="5" spellcheck="false" data-i18n-placeholder="add.urlsPlaceholder"></textarea>
       </label>
+      <p class="hint hidden" id="batchHint"></p>
       <div class="chips" id="addTorrents"></div>
       <div class="video-box hidden" id="videoBox">
         <div class="video-head">
@@ -205,6 +272,8 @@
           <span data-i18n="add.quality"></span>
           <select id="addQuality"></select>
         </label>
+        <label class="check"><input type="checkbox" id="addSubs"><span data-i18n="add.subs"></span></label>
+        <label class="check hidden" id="playlistRow"><input type="checkbox" id="addPlaylist"><span id="playlistText"></span></label>
       </div>
       <label class="field">
         <span data-i18n="add.dir"></span>
@@ -227,12 +296,30 @@
           <input type="text" id="addName" spellcheck="false" data-i18n-placeholder="add.filenameHint">
         </label>
       </div>
+      <label class="field">
+        <span data-i18n="add.checksum"></span>
+        <input type="text" id="addHash" spellcheck="false" data-i18n-placeholder="add.checksumHint">
+      </label>
       <p class="error-text hidden" id="addError"></p>
       <div class="dialog-actions">
         <button type="button" class="btn ghost" id="addPickTorrent"><span class="ico" data-icon="file"></span><span data-i18n="toolbar.torrent"></span></button>
         <div class="spacer"></div>
         <button type="button" class="btn" id="addCancel" data-i18n="common.cancel"></button>
         <button type="submit" class="btn primary" id="addSubmit" data-i18n="add.start"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 換新網址 -->
+  <dialog id="urlDialog" class="dialog">
+    <form method="dialog" id="urlForm">
+      <h2 data-i18n="updateUrl.title"></h2>
+      <p class="muted" id="urlTaskName"></p>
+      <label class="field"><input type="text" id="urlInput" spellcheck="false" required placeholder="https://"></label>
+      <div class="dialog-actions">
+        <div class="spacer"></div>
+        <button type="button" class="btn" id="urlCancel" data-i18n="common.cancel"></button>
+        <button type="submit" class="btn primary" data-i18n="updateUrl.ok"></button>
       </div>
     </form>
   </dialog>

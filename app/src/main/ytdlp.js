@@ -110,6 +110,41 @@ function probe(bin, info) {
   });
 }
 
+// 看起來像播放清單的網址（YouTube list=、Bilibili 合集、SoundCloud sets…）
+function isPlaylistUrl(url) {
+  return /[?&]list=|\/playlist\b|\/sets\/|\/album\/|\/channel\/|\/@[^/]+\/(videos|streams)|space\.bilibili\.com|\/favlist|\/collectiondetail/i.test(url);
+}
+
+/** 只列出播放清單的項目（不下載）：{ title, entries: [{ url, title }] } */
+function probePlaylist(bin, info) {
+  return new Promise((resolve, reject) => {
+    const { args, cookieFile } = commonArgs(info);
+    const a = args.filter((x) => x !== '--no-playlist');
+    const proc = spawn(bin, [...a, '--yes-playlist', '--flat-playlist', '-J', '--', info.url], { windowsHide: true });
+    const out = [];
+    let err = '';
+    proc.stdout.on('data', (d) => out.push(d));
+    proc.stderr.on('data', (d) => { err = (err + d).slice(-4000); });
+    const timer = setTimeout(() => proc.kill(), 90_000);
+    proc.on('error', (e) => { clearTimeout(timer); rmQuiet(cookieFile); reject(e); });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      rmQuiet(cookieFile);
+      if (code !== 0) return reject(new Error(lastError(err) || `yt-dlp exited ${code}`));
+      try {
+        const j = JSON.parse(Buffer.concat(out).toString('utf8'));
+        const entries = (j._type === 'playlist' ? j.entries || [] : [])
+          .map((e) => ({ url: e.url || e.webpage_url || '', title: e.title || e.id || '' }))
+          .filter((e) => /^https?:/i.test(e.url))
+          .slice(0, 500);
+        resolve({ title: j.title || '', entries });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
 function lastError(text) {
   const lines = String(text).split(/\r?\n/).filter((l) => l.startsWith('ERROR'));
   return (lines.pop() || '').replace(/^ERROR:\s*/, '').slice(0, 500);
@@ -158,7 +193,15 @@ class VideoJob extends EventEmitter {
     // 存成到處都能播的 MP4：優先 H.264 畫面＋AAC 聲音（AV1／VP9＋Opus 很多播放器播不了）。
     // 畫質上限仍由 -f 的 height 篩選決定；只有 VP9／AV1 的影片也會照樣封裝成 MP4。
     args.push('-S', 'vcodec:h264,acodec:aac');
-    if (this.ffmpeg && t.video?.quality !== 'audio') args.push('--merge-output-format', 'mp4');
+    const audioOnly = t.video?.quality === 'audio';
+    if (this.ffmpeg && !audioOnly) args.push('--merge-output-format', 'mp4');
+    // 只要音訊：有 ffmpeg 就轉成到處都能播的 MP3
+    if (this.ffmpeg && audioOnly) args.push('-x', '--audio-format', 'mp3', '--audio-quality', '0');
+    // 字幕：有 ffmpeg 就嵌進影片，否則另存字幕檔
+    if (t.video?.subs && !audioOnly) {
+      args.push('--write-subs', '--sub-langs', 'all,-live_chat');
+      if (this.ffmpeg) args.push('--embed-subs');
+    }
     if (this.speedLimit > 0) args.push('--limit-rate', `${this.speedLimit}K`);
     args.push('--', t.url);
 
@@ -242,10 +285,10 @@ function removeVideoFiles(dir, filename, filepath) {
   try { list = fs.readdirSync(dir); } catch { return; }
   for (const f of list) {
     if (!f.startsWith(`${stem}.`)) continue;
-    if (f === base || /\.(part|ytdl|temp)$/.test(f) || /\.f\d+\./.test(f) || /\.part-Frag\d+/.test(f)) {
+    if (f === base || /\.(part|ytdl|temp|vtt|srt|ass)$/.test(f) || /\.f\d+\./.test(f) || /\.part-Frag\d+/.test(f)) {
       rmQuiet(path.join(dir, f));
     }
   }
 }
 
-module.exports = { probe, VideoJob, isVideoUrl, removeVideoFiles, formatSelector };
+module.exports = { probe, probePlaylist, isPlaylistUrl, VideoJob, isVideoUrl, removeVideoFiles, formatSelector };

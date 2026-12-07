@@ -9,7 +9,7 @@ const { app } = require('electron');
 
 const { Aria2 } = require('./aria2');
 const { JsonStore } = require('./settings');
-const { VideoJob, probe, isVideoUrl, removeVideoFiles } = require('./ytdlp');
+const { VideoJob, probe, probePlaylist, isPlaylistUrl, isVideoUrl, removeVideoFiles } = require('./ytdlp');
 
 // 狀態：queued（排隊）、active（下載中）、paused、completed、error
 const FINAL = new Set(['completed']);
@@ -46,6 +46,61 @@ function safeFilename(name) {
   if (!name || typeof name !== 'string') return '';
   const base = name.split(/[\\/]/).pop().replace(/[\x00-\x1f<>:"|?*]/g, '_').trim();
   return base === '.' || base === '..' ? '' : base.slice(0, 240);
+}
+
+// 依副檔名自動分類（資料夾名稱跟著介面語言）
+const CATEGORIES = {
+  video: ['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v', 'ts', 'mpg', 'mpeg'],
+  music: ['mp3', 'flac', 'wav', 'aac', 'm4a', 'ogg', 'opus', 'wma', 'ape', 'alac'],
+  archives: ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst', 'iso', 'dmg', 'img'],
+  programs: ['exe', 'msi', 'msix', 'pkg', 'deb', 'rpm', 'appimage', 'apk', 'flatpak', 'snap'],
+  documents: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'txt', 'rtf', 'epub', 'csv', 'md'],
+  images: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'heic', 'avif', 'bmp', 'tif', 'tiff', 'psd'],
+};
+
+function categoryOf(kind, name, quality) {
+  if (kind === 'video') return quality === 'audio' ? 'music' : 'video';
+  const ext = path.extname(name || '').slice(1).toLowerCase();
+  return Object.keys(CATEGORIES).find((c) => CATEGORIES[c].includes(ext)) || '';
+}
+
+// 雜湊值：依長度判斷演算法（aria2 的 --checksum 格式）
+const HASH_TYPES = { 32: 'md5', 40: 'sha-1', 64: 'sha-256', 128: 'sha-512' };
+function parseChecksum(v) {
+  const hex = String(v || '').trim().toLowerCase().replace(/^(md5|sha-?1|sha-?256|sha-?512)[:=]/, '');
+  if (!hex) return null;
+  if (!/^[0-9a-f]+$/.test(hex) || !HASH_TYPES[hex.length]) throw new Error('bad checksum');
+  return `${HASH_TYPES[hex.length]}=${hex}`;
+}
+
+// 現在是否在 "HH:MM"–"HH:MM" 時段內（可跨午夜；開始等於結束 = 整天）
+function inWindow(start, end, now = new Date()) {
+  const m = (s) => { const [h, mm] = String(s).split(':').map(Number); return h * 60 + mm; };
+  const a = m(start);
+  const b = m(end);
+  const n = now.getHours() * 60 + now.getMinutes();
+  if (a === b) return true;
+  return a < b ? n >= a && n < b : n >= a || n < b;
+}
+
+// 目的地已經有同名檔案時，改成「名稱 (1).副檔名」
+function freeName(dir, name) {
+  const ext = path.extname(name);
+  const stem = ext ? name.slice(0, -ext.length) : name;
+  let candidate = name;
+  for (let i = 1; fs.existsSync(path.join(dir, candidate)); i += 1) candidate = `${stem} (${i})${ext}`;
+  return candidate;
+}
+
+// 同一顆硬碟直接改名；跨硬碟（EXDEV）就複製後刪除
+async function moveEntry(src, dst) {
+  try {
+    await fs.promises.rename(src, dst);
+  } catch (err) {
+    if (err.code !== 'EXDEV') throw err;
+    await fs.promises.cp(src, dst, { recursive: true, errorOnExist: true, force: false });
+    await fs.promises.rm(src, { recursive: true, force: true });
+  }
 }
 
 function isAllowedUrl(url) {
@@ -107,6 +162,11 @@ class Manager extends EventEmitter {
     }
     this.timer = setInterval(() => this.tick().catch((e) => console.error('[tick]', e)), 1000);
     this.tick().catch(() => {});
+    // 上次關閉前完成但還沒搬走的
+    for (const task of this.tasks.values()) {
+      task.moving = false;
+      if (task.status === 'completed' && task.dest && !task.moveError) this.moveToDest(task);
+    }
   }
 
   async stop() {
@@ -143,14 +203,27 @@ class Manager extends EventEmitter {
     if (kind !== 'torrent-file' && !isAllowedUrl(req.url)) throw new Error(this.t('error.badUrl'));
     if (kind === 'video' && !this.engines.ytdlp.found) throw new Error(this.t('error.noYtdlp'));
     if (kind !== 'video' && !this.engines.aria2.found) throw new Error(this.t('error.noAria2'));
-    const dir = req.dir && path.isAbsolute(req.dir) ? req.dir : this.settings.get('downloadDir');
     const filename = safeFilename(req.filename);
+    const name = filename || req.torrentName || nameFromUrl(req.url || '');
+    const quality = req.quality || this.settings.get('videoQuality');
+    const category = categoryOf(kind, name, quality);
+    let checksum = null;
+    try { checksum = kind === 'http' ? parseChecksum(req.checksum) : null; } catch { throw new Error(this.t('error.badChecksum')); }
+    // autoDir：介面上沒改資料夾 → 當作沒指定，套用自動分類
+    const chosen = req.dir && path.isAbsolute(req.dir) && !req.autoDir ? req.dir : null;
+    const ask = this.settings.get('askLocation');
+    const id = newId();
+    // 每次詢問位置：先下載到暫存資料夾（每個任務一個子資料夾），完成後再搬到 dest
+    const dir = ask ? path.join(this.tempRoot(), id) : chosen || this.defaultDir(category);
     const task = {
-      id: newId(),
+      id,
       kind,
       url: req.url || '',
-      name: filename || req.torrentName || nameFromUrl(req.url || ''),
+      name,
       filename,
+      category,
+      checksum,
+      order: Date.now(),
       dir,
       connections: this.clampConn(req.connections),
       speedLimit: Math.max(0, Math.round(Number(req.speedLimit) || 0)),
@@ -169,9 +242,11 @@ class Manager extends EventEmitter {
         cookies: typeof req.cookies === 'string' ? req.cookies : '',
         userAgent: typeof req.userAgent === 'string' ? req.userAgent : '',
       },
-      video: kind === 'video' ? { quality: req.quality || this.settings.get('videoQuality') } : null,
+      video: kind === 'video' ? { quality, subs: typeof req.subs === 'boolean' ? req.subs : this.settings.get('videoSubs') } : null,
       torrent: req.torrent || null, // .torrent 內容（base64），重新加入時要用
     };
+    // null = 還沒選，由主程序跳視窗詢問；手動新增沒改資料夾的直接用預設位置
+    if (ask) task.dest = chosen || (req.autoDir ? this.defaultDir(category) : null);
     fs.mkdirSync(dir, { recursive: true });
     this.tasks.set(task.id, task);
     this.persist();
@@ -179,10 +254,170 @@ class Manager extends EventEmitter {
     return task.id;
   }
 
+  /** 預設存放位置（開啟自動分類時加上類別子資料夾） */
+  defaultDir(category) {
+    const base = this.settings.get('downloadDir');
+    return this.settings.get('categorize') && category ? path.join(base, this.t(`category.${category}`)) : base;
+  }
+
+  /** 換新網址從原本的進度繼續（網址過期時用） */
+  async updateUrl(id, url, headers) {
+    const task = this.tasks.get(id);
+    if (!task || task.kind !== 'http' || task.status === 'completed' || !isAllowedUrl(url) || /^magnet:/i.test(url)) return false;
+    if (task.gid) {
+      await this.aria2Call('forceRemove', task.gid).catch(() => {});
+      await new Promise((r) => setTimeout(r, 300));
+      await this.aria2Call('removeDownloadResult', task.gid).catch(() => {});
+    }
+    // 檔名固定下來，aria2 才會找到原本的檔案與 .aria2 控制檔接著下載
+    if (!task.filename && task.files?.[0]) task.filename = path.basename(task.files[0]);
+    task.url = url;
+    if (headers) {
+      for (const k of ['referrer', 'cookies', 'userAgent']) if (typeof headers[k] === 'string') task.headers[k] = headers[k];
+    }
+    task.gid = newGid();
+    task.error = '';
+    task.autoRetries = 0;
+    task.lastFailedAt = 0;
+    task.status = 'queued';
+    this.persist();
+    this.tick().catch(() => {});
+    return true;
+  }
+
+  /** 擴充功能送來的下載是不是某個沒下載完的任務（同檔名、同大小） */
+  findResumable(req) {
+    const size = Number(req.size) || 0;
+    if (!size) return null;
+    const name = safeFilename(req.filename) || nameFromUrl(req.url || '');
+    return [...this.tasks.values()].find((t) => t.kind === 'http' && t.status !== 'completed' && t.status !== 'active'
+      && t.totalLength === size && t.name === name) || null;
+  }
+
+  /** 排隊順序：把 id 移到 beforeId 前面（beforeId 空 = 最後） */
+  reorder(id, beforeId) {
+    const task = this.tasks.get(id);
+    if (!task || task.status !== 'queued' || id === beforeId) return;
+    const list = [...this.tasks.values()].filter((t) => t.status === 'queued' && t.id !== id)
+      .sort((a, b) => (a.order ?? a.createdAt) - (b.order ?? b.createdAt));
+    const i = list.findIndex((t) => t.id === beforeId);
+    list.splice(i < 0 ? list.length : i, 0, task);
+    const base = Math.min(...list.map((t) => t.order ?? t.createdAt));
+    list.forEach((t, n) => { t.order = base + n; });
+    this.persist();
+    this.emitTasks();
+  }
+
+  /** 立即開始：不管同時下載數與排程時段 */
+  startNow(id) {
+    const task = this.tasks.get(id);
+    if (!task || !['queued', 'paused'].includes(task.status)) return;
+    task.force = true;
+    task.status = 'queued';
+    this.persist();
+    this.tick().catch(() => {});
+  }
+
+  /** 排程：現在可不可以下載 */
+  inSchedule() {
+    const s = this.settings;
+    return !s.get('scheduleOn') || inWindow(s.get('scheduleStart'), s.get('scheduleEnd'));
+  }
+
+  /** 全域限速（限速時段內改用另一個值） */
+  globalLimit() {
+    const s = this.settings;
+    return s.get('altSpeedOn') && inWindow(s.get('altSpeedStart'), s.get('altSpeedEnd')) ? s.get('altSpeedLimit') : s.get('speedLimit');
+  }
+
+  applyGlobalLimit() {
+    const limit = this.globalLimit();
+    if (limit === this.appliedLimit || !this.aria2?.ready) return;
+    this.appliedLimit = limit;
+    this.aria2.call('changeGlobalOption', { 'max-overall-download-limit': limit > 0 ? `${limit}K` : '0' }).catch(() => { this.appliedLimit = null; });
+  }
+
+  tempRoot() {
+    return this.settings.get('tempDir') || path.join(this.settings.get('downloadDir'), 'PGet Temp');
+  }
+
+  /** 還在等使用者選位置的任務 */
+  awaitingDest() {
+    return [...this.tasks.values()].filter((t) => t.dest === null);
+  }
+
+  /** 設定（或重新選擇）存放位置；已經下載完的就直接搬過去 */
+  setDest(id, dir) {
+    const task = this.tasks.get(id);
+    if (!task || !('dest' in task) || task.moving || typeof dir !== 'string' || !path.isAbsolute(dir)) return;
+    task.dest = dir;
+    task.moveError = '';
+    if (task.status === 'completed') this.moveToDest(task);
+    this.persist();
+    this.emitTasks();
+  }
+
+  async moveToDest(task) {
+    const src = task.dir;
+    const dest = task.dest;
+    task.moving = true;
+    this.emitTasks();
+    try {
+      await fs.promises.mkdir(dest, { recursive: true });
+      const renamed = new Map();
+      for (const name of await fs.promises.readdir(src)) {
+        const target = freeName(dest, name);
+        await moveEntry(path.join(src, name), path.join(dest, target));
+        renamed.set(name, target);
+      }
+      await fs.promises.rmdir(src).catch(() => {});
+      const fix = (rel) => {
+        if (!rel) return rel;
+        const [first, ...rest] = rel.split(/[\\/]/);
+        return path.join(renamed.get(first) || first, ...rest);
+      };
+      task.files = (task.files || []).map(fix);
+      if (task.btDir) task.btDir = fix(task.btDir);
+      if (task.filePath) task.filePath = path.join(dest, fix(path.relative(src, task.filePath)));
+      if (task.kind === 'http' && task.files[0]) task.name = path.basename(task.files[0]);
+      else if (task.filePath) task.name = path.basename(task.filePath);
+      task.dir = dest;
+      delete task.dest;
+      task.moving = false;
+      this.emit('completed', task);
+    } catch (err) {
+      task.moving = false;
+      task.moveError = err.message;
+      this.emit('failed', task);
+    }
+    this.persist();
+    this.emitTasks();
+  }
+
+  // 下載結束：有指定位置就搬過去，還沒選就等使用者選
+  finish(task) {
+    task.force = false;
+    task.status = 'completed';
+    task.finishedAt = Date.now();
+    task.downloadSpeed = 0;
+    task.connectionsNow = 0;
+    task.completedLength = task.totalLength || task.completedLength;
+    if (task.headers) task.headers.cookies = ''; // 完成後不留 cookie
+    if (task.dest) this.moveToDest(task);
+    else if (task.dest === undefined) this.emit('completed', task);
+  }
+
   async probeVideo(req) {
     if (!this.engines.ytdlp.found) throw new Error(this.t('error.noYtdlp'));
     if (!isAllowedUrl(req.url)) throw new Error(this.t('error.badUrl'));
-    return probe(this.engines.ytdlp.path, { ...req, ffmpeg: this.engines.ffmpeg.found ? this.engines.ffmpeg.path : null });
+    const info = { ...req, ffmpeg: this.engines.ffmpeg.found ? this.engines.ffmpeg.path : null };
+    const [video, list] = await Promise.all([
+      probe(this.engines.ytdlp.path, info).catch((e) => ({ error: e })),
+      isPlaylistUrl(req.url) ? probePlaylist(this.engines.ytdlp.path, info).catch(() => null) : null,
+    ]);
+    const playlist = list?.entries.length > 1 ? list : null;
+    if (video.error && !playlist) throw video.error;
+    return { ...(video.error ? { title: playlist.title, qualities: [] } : video), playlist };
   }
 
   async pause(id) {
@@ -190,6 +425,7 @@ class Manager extends EventEmitter {
     if (!task || FINAL.has(task.status) || task.status === 'error') return;
     const wasActive = task.status === 'active';
     task.status = 'paused';
+    task.force = false;
     task.downloadSpeed = 0;
     if (wasActive) {
       if (task.kind === 'video') this.jobs.get(id)?.stop();
@@ -260,12 +496,14 @@ class Manager extends EventEmitter {
         }
       }
     }
+    // 暫存資料夾裡的子資料夾（只在空了的時候刪）
+    if ('dest' in task && deleteFiles) try { fs.rmdirSync(task.dir); } catch {}
     this.persist();
     this.emitTasks();
   }
 
   clearCompleted() {
-    for (const [id, t] of this.tasks) if (t.status === 'completed') this.tasks.delete(id);
+    for (const [id, t] of this.tasks) if (t.status === 'completed' && !('dest' in t)) this.tasks.delete(id);
     this.persist();
     this.emitTasks();
   }
@@ -288,11 +526,8 @@ class Manager extends EventEmitter {
   }
 
   applySettings(changed) {
-    if ('speedLimit' in changed && this.aria2?.ready) {
-      const v = changed.speedLimit > 0 ? `${changed.speedLimit}K` : '0';
-      this.aria2.call('changeGlobalOption', { 'max-overall-download-limit': v }).catch(() => {});
-    }
-    if ('maxConcurrent' in changed) this.tick().catch(() => {});
+    if (['speedLimit', 'altSpeedOn', 'altSpeedStart', 'altSpeedEnd', 'altSpeedLimit'].some((k) => k in changed)) this.applyGlobalLimit();
+    if (['maxConcurrent', 'scheduleOn', 'scheduleStart', 'scheduleEnd'].some((k) => k in changed)) this.tick().catch(() => {});
   }
 
   // ---------- 內部 ----------
@@ -307,6 +542,7 @@ class Manager extends EventEmitter {
     this.ticking = true;
     try {
       await this.syncAria2();
+      this.applyGlobalLimit();
       await this.schedule();
       this.speed = [...this.tasks.values()].reduce((s, t) => s + (t.status === 'active' ? t.downloadSpeed || 0 : 0), 0);
       this.emitTasks();
@@ -318,10 +554,22 @@ class Manager extends EventEmitter {
 
   async schedule() {
     const max = this.settings.get('maxConcurrent');
+    const open = this.inSchedule();
+    // 排程時段外：正在下載的（「立即開始」的除外）先退回排隊
+    if (!open) {
+      for (const t of this.tasks.values()) {
+        if (t.status !== 'active' || t.force) continue;
+        if (t.kind === 'video') this.jobs.get(t.id)?.stop();
+        else await this.aria2Call('forcePause', t.gid).catch(() => {});
+        t.status = 'queued';
+        t.downloadSpeed = 0;
+      }
+    }
     let active = [...this.tasks.values()].filter((t) => t.status === 'active').length;
-    const queued = [...this.tasks.values()].filter((t) => t.status === 'queued').sort((a, b) => a.createdAt - b.createdAt);
+    const queued = [...this.tasks.values()].filter((t) => t.status === 'queued')
+      .sort((a, b) => (b.force ? 1 : 0) - (a.force ? 1 : 0) || (a.order ?? a.createdAt) - (b.order ?? b.createdAt));
     for (const task of queued) {
-      if (active >= max) break;
+      if (!task.force && (active >= max || !open)) break;
       if (task.kind === 'video') {
         this.startVideo(task);
         active += 1;
@@ -348,6 +596,7 @@ class Manager extends EventEmitter {
     };
     if (task.filename && (task.kind === 'http')) o.out = task.filename;
     if (task.speedLimit > 0) o['max-download-limit'] = `${task.speedLimit}K`;
+    if (task.checksum) o.checksum = task.checksum;
     const h = task.headers || {};
     if (h.referrer) o.referer = h.referrer;
     if (h.userAgent) o['user-agent'] = h.userAgent;
@@ -411,11 +660,7 @@ class Manager extends EventEmitter {
     };
     job.on('done', () => {
       end();
-      task.status = 'completed';
-      task.finishedAt = Date.now();
-      task.completedLength = task.totalLength || task.completedLength;
-      if (task.headers) task.headers.cookies = ''; // 完成後不留 cookie
-      this.emit('completed', task);
+      this.finish(task);
     });
     job.on('error', (msg) => {
       end();
@@ -484,12 +729,7 @@ class Manager extends EventEmitter {
           task.completedLength = 0;
           return;
         }
-        task.status = 'completed';
-        task.finishedAt = Date.now();
-        task.downloadSpeed = 0;
-        task.connectionsNow = 0;
-        if (task.headers) task.headers.cookies = '';
-        this.emit('completed', task);
+        this.finish(task);
         break;
       case 'error':
         this.handleAria2Error(task, s);
@@ -528,7 +768,7 @@ class Manager extends EventEmitter {
       }
     }
     task.status = 'error';
-    task.error = msg || `aria2 error ${s.errorCode}`;
+    task.error = s.errorCode === '32' ? this.t('error.checksum') : msg || `aria2 error ${s.errorCode}`;
     task.downloadSpeed = 0;
     task.connectionsNow = 0;
     this.emit('failed', task);
@@ -548,4 +788,4 @@ class Manager extends EventEmitter {
   }
 }
 
-module.exports = { Manager, guessKind, isAllowedUrl, safeFilename };
+module.exports = { Manager, guessKind, isAllowedUrl, safeFilename, inWindow, parseChecksum, categoryOf };

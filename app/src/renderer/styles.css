@@ -277,3 +277,15 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; min-he
   .toolbar .btn.ghost span:not(.ico) { display: none; }
 }
 input:disabled, select:disabled, textarea:disabled { opacity: .5; cursor: not-allowed; }
+
+/* 全部完成後 */
+.after-all { display: flex; flex-direction: column; gap: 6px; padding: 0 4px; }
+.after-all select { width: 100%; height: 32px; }
+input[type="time"] { background: var(--bg-sunken); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 5px 8px; color: var(--text); color-scheme: light dark; }
+.row-control input[type="time"] { width: 110px; }
+/* 拖曳排隊順序 */
+.task[draggable="true"] { cursor: grab; }
+.task.dragging { opacity: .45; }
+.task.drop-before { box-shadow: 0 -3px 0 var(--accent); }
+.task.drop-after { box-shadow: 0 3px 0 var(--accent); }
+.video-box .check input { accent-color: var(--accent); }

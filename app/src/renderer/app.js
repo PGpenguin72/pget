@@ -15,8 +15,10 @@ const state = {
   version: '',
   platform: '',
   homepage: 'https://pget.pg72.tw',
+  extensions: {},
   serverPort: 0,
   update: null,
+  afterAll: 'none',
 };
 
 // ---------- i18n ----------
@@ -94,6 +96,48 @@ const FILTERS = {
 };
 const KIND_ICON = { http: 'link', video: 'video', torrent: 'magnet', 'torrent-file': 'file', magnet: 'magnet' };
 const rows = new Map(); // id → { el, refs }
+const RANK = { active: 0, queued: 1, paused: 2, error: 3, completed: 4 };
+const DRAG_TYPE = 'application/x-pget-task';
+let dragId = null;
+
+// 排隊中的任務（依順序）
+const queuedTasks = () => state.tasks.filter((x) => x.status === 'queued').sort((a, b) => (a.order ?? a.createdAt) - (b.order ?? b.createdAt));
+
+function setupRowDrag(el, id) {
+  el.addEventListener('dragstart', (e) => {
+    dragId = id;
+    e.dataTransfer.setData(DRAG_TYPE, id);
+    e.dataTransfer.effectAllowed = 'move';
+    el.classList.add('dragging');
+  });
+  el.addEventListener('dragend', () => {
+    dragId = null;
+    el.classList.remove('dragging');
+  });
+  const after = (e) => e.clientY > el.getBoundingClientRect().top + el.offsetHeight / 2;
+  el.addEventListener('dragover', (e) => {
+    if (!dragId || dragId === id || el.dataset.status !== 'queued') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const below = after(e);
+    el.classList.toggle('drop-after', below);
+    el.classList.toggle('drop-before', !below);
+  });
+  el.addEventListener('dragleave', () => el.classList.remove('drop-before', 'drop-after'));
+  el.addEventListener('drop', (e) => {
+    if (!dragId || el.dataset.status !== 'queued') return;
+    e.preventDefault();
+    e.stopPropagation();
+    el.classList.remove('drop-before', 'drop-after');
+    let before = id;
+    if (after(e)) {
+      const list = queuedTasks().filter((x) => x.id !== dragId);
+      before = list[list.findIndex((x) => x.id === id) + 1]?.id || '';
+    }
+    api.tasks.reorder(dragId, before);
+    dragId = null;
+  });
+}
 
 function makeRow(task) {
   const el = document.createElement('div');
@@ -116,6 +160,7 @@ function makeRow(task) {
   actions.className = 'task-actions';
   el.append(iconBox, body, actions);
   const refs = { iconBox, name, bar, fill, meta, actions, kind: null, actionsKey: '' };
+  setupRowDrag(el, task.id);
   rows.set(task.id, { el, refs });
   return rows.get(task.id);
 }
@@ -140,6 +185,7 @@ function span(text, cls) {
 function updateRow(row, task, force) {
   const { el, refs } = row;
   el.dataset.status = task.status;
+  el.draggable = task.status === 'queued';
   if (refs.kind !== task.kind || force) {
     refs.kind = task.kind;
     refs.iconBox.replaceChildren(iconSpan(KIND_ICON[task.kind] || 'link'));
@@ -170,6 +216,12 @@ function updateRow(row, task, force) {
     parts.push(span(t('task.connections', { n: task.connectionsNow || 0, max: task.connections })));
   }
   if (task.fallbackNote && task.status !== 'completed') parts.push(span(t('task.fallback', { n: task.fallbackNote }), 'note'));
+  if (task.moving) parts.push(span(t('task.moving'), 'note'));
+  else if (task.moveError) {
+    const e = span(t('task.moveError', { msg: task.moveError }), 'err');
+    e.title = task.moveError;
+    parts.push(e);
+  } else if (task.status === 'completed' && task.dest === null) parts.push(span(t('task.awaitingDest'), 'note'));
   if (task.status === 'error' && task.error) {
     const e = span(task.error, 'err');
     e.title = task.error;
@@ -178,15 +230,19 @@ function updateRow(row, task, force) {
   refs.meta.replaceChildren(...parts);
 
   // 動作按鈕（狀態變了才重建，避免滑鼠移上去時閃爍）
-  const key = `${task.status}|${force ? Math.random() : ''}`;
+  const movable = 'dest' in task && !task.moving;
+  const key = `${task.status}|${movable}|${force ? Math.random() : ''}`;
   if (refs.actionsKey !== key) {
     refs.actionsKey = key;
     const btns = [];
     const id = task.id;
+    if (task.status === 'queued') btns.push(actionButton('bolt', 'action.startNow', () => api.tasks.startNow(id)));
     if (task.status === 'active' || task.status === 'queued') btns.push(actionButton('pause', 'action.pause', () => api.tasks.pause(id)));
     if (task.status === 'paused') btns.push(actionButton('play', 'action.resume', () => api.tasks.resume(id)));
     if (task.status === 'error') btns.push(actionButton('retry', 'action.retry', () => api.tasks.retry(id)));
-    if (task.status === 'completed') btns.push(actionButton('open', 'action.openFile', () => openResult(api.tasks.openFile(id))));
+    if (task.kind === 'http' && task.status !== 'completed') btns.push(actionButton('link', 'action.updateUrl', () => askUrl(task)));
+    if (movable) btns.push(actionButton('move', 'action.moveTo', () => api.tasks.moveTo(id)));
+    else if (task.status === 'completed') btns.push(actionButton('open', 'action.openFile', () => openResult(api.tasks.openFile(id))));
     btns.push(actionButton('folder', 'action.openFolder', () => openResult(api.tasks.openFolder(id))));
     btns.push(actionButton('trash', 'action.remove', () => askRemove(task)));
     refs.actions.replaceChildren(...btns);
@@ -200,7 +256,8 @@ async function openResult(p) {
 
 function renderTasks(force = false) {
   const list = $('#taskList');
-  const visible = state.tasks.filter(FILTERS[state.filter]).sort((a, b) => b.createdAt - a.createdAt);
+  const visible = state.tasks.filter(FILTERS[state.filter]).sort((a, b) => (RANK[a.status] ?? 9) - (RANK[b.status] ?? 9)
+    || (a.status === 'queued' ? (a.order ?? a.createdAt) - (b.order ?? b.createdAt) : b.createdAt - a.createdAt));
   const keep = new Set(visible.map((x) => x.id));
   for (const [id, row] of rows) {
     if (!keep.has(id)) {
@@ -284,6 +341,11 @@ function renderUpdate() {
   if (show) $('#updateText').textContent = t('update.available', { version: u.latest });
 }
 
+function renderPairHint() {
+  const show = !state.settings.pairedClients?.length && !localStorage.getItem('dismiss-pair');
+  $('#pairBanner').classList.toggle('hidden', !show);
+}
+
 // ---------- 設定頁 ----------
 
 function renderSettings() {
@@ -291,6 +353,22 @@ function renderSettings() {
   if (!s || !('connections' in s)) return;
   $('#setDir').value = s.downloadDir;
   $('#setDir').title = s.downloadDir;
+  $('#setAsk').checked = s.askLocation;
+  $('#tempDirRow').classList.toggle('hidden', !s.askLocation);
+  $('#setTempDir').value = s.tempDir || t('settings.tempDirDefault');
+  $('#setTempDir').title = $('#setTempDir').value;
+  $('#setCategorize').checked = s.categorize;
+  $('#setSubs').checked = s.videoSubs;
+  $('#setSchedOn').checked = s.scheduleOn;
+  $('#schedRow').classList.toggle('hidden', !s.scheduleOn);
+  $('#setSchedStart').value = s.scheduleStart;
+  $('#setSchedEnd').value = s.scheduleEnd;
+  $('#setAltOn').checked = s.altSpeedOn;
+  $('#altRow').classList.toggle('hidden', !s.altSpeedOn);
+  $('#altLimitRow').classList.toggle('hidden', !s.altSpeedOn);
+  $('#setAltStart').value = s.altSpeedStart;
+  $('#setAltEnd').value = s.altSpeedEnd;
+  $('#setAltLimit').value = String(s.altSpeedLimit);
   $('#setConn').value = String(s.connections);
   $('#setConnOut').textContent = String(Math.min(s.connections, state.engines.maxConnections || 128));
   $('#setConcurrent').value = String(s.maxConcurrent);
@@ -308,6 +386,7 @@ function renderSettings() {
   $('#aboutVersion').textContent = `v${state.version}`;
   $('#serverInfo').textContent = state.serverPort ? t('settings.serverPort', { port: state.serverPort }) : t('settings.serverOff');
 
+  renderPairHint();
   const ul = $('#clientList');
   ul.replaceChildren();
   if (!s.pairedClients?.length) {
@@ -367,6 +446,20 @@ function setupSettings() {
     const dir = await api.pickFolder(state.settings.downloadDir);
     if (dir) saveSetting({ downloadDir: dir });
   });
+  $('#setAsk').addEventListener('change', (e) => saveSetting({ askLocation: e.target.checked }));
+  $('#setTempDirBrowse').addEventListener('click', async (e) => {
+    e.preventDefault();
+    const dir = await api.pickFolder(state.settings.tempDir || state.settings.downloadDir);
+    if (dir) saveSetting({ tempDir: dir });
+  });
+  $('#setCategorize').addEventListener('change', (e) => saveSetting({ categorize: e.target.checked }));
+  $('#setSubs').addEventListener('change', (e) => saveSetting({ videoSubs: e.target.checked }));
+  $('#setSchedOn').addEventListener('change', (e) => saveSetting({ scheduleOn: e.target.checked }));
+  $('#setAltOn').addEventListener('change', (e) => saveSetting({ altSpeedOn: e.target.checked }));
+  for (const [sel, key] of [['#setSchedStart', 'scheduleStart'], ['#setSchedEnd', 'scheduleEnd'], ['#setAltStart', 'altSpeedStart'], ['#setAltEnd', 'altSpeedEnd']]) {
+    $(sel).addEventListener('change', (e) => e.target.value && saveSetting({ [key]: e.target.value }));
+  }
+  $('#setAltLimit').addEventListener('change', (e) => saveSetting({ altSpeedLimit: Number(e.target.value) }));
   const conn = $('#setConn');
   conn.addEventListener('input', () => { $('#setConnOut').textContent = conn.value; });
   conn.addEventListener('change', () => saveSetting({ connections: Number(conn.value) }));
@@ -421,7 +514,16 @@ function setupNav() {
   $('#btnPauseAll').addEventListener('click', () => api.tasks.pauseAll());
   $('#btnResumeAll').addEventListener('click', () => api.tasks.resumeAll());
   $('#btnClear').addEventListener('click', () => api.tasks.clearCompleted());
+  $('#afterAll').value = state.afterAll;
+  $('#afterAll').addEventListener('change', async (e) => { state.afterAll = await api.setAfterAll(e.target.value); });
   $('#updateView').addEventListener('click', () => state.update?.url && api.openExternal(state.update.url));
+  for (const b of document.querySelectorAll('[data-store]')) {
+    b.addEventListener('click', () => api.openExternal(state.extensions[b.dataset.store]));
+  }
+  $('#pairClose').addEventListener('click', () => {
+    localStorage.setItem('dismiss-pair', '1');
+    renderPairHint();
+  });
   $('#updateClose').addEventListener('click', () => {
     if (state.update) sessionStorage.setItem(`dismiss-${state.update.latest}`, '1');
     renderUpdate();
@@ -430,12 +532,39 @@ function setupNav() {
 
 // ---------- 新增下載 ----------
 
-const add = { torrents: [], probed: null, probeUrl: '' };
+const add = { torrents: [], probed: null, probeUrl: '', dirTouched: false };
 const VIDEO_RE = /^(https?:\/\/)?([\w-]+\.)*(youtube\.com|youtu\.be|bilibili\.com|b23\.tv|vimeo\.com|dailymotion\.com|twitch\.tv|twitter\.com|x\.com|tiktok\.com|instagram\.com|facebook\.com|fb\.watch|nicovideo\.jp|nico\.ms|soundcloud\.com|reddit\.com|streamable\.com|bandcamp\.com|rumble\.com)\//i;
 
 function parseUrls(text) {
   return text.split(/[\r\n]+|\s(?=(?:https?|ftp|magnet):)/i).map((s) => s.trim()).filter(Boolean);
 }
+
+// 批次網址：img[001-120].jpg、part[a-f].rar 展開成多個（最多 500 個）
+const BATCH_MAX = 500;
+const BATCH_RE = /\[(\d+)-(\d+)\]|\[([a-z])-([a-z])\]/i;
+function expandBatch(url, out = []) {
+  const m = /^magnet:/i.test(url) ? null : url.match(BATCH_RE);
+  if (!m) {
+    out.push(url);
+    return out;
+  }
+  const head = url.slice(0, m.index);
+  const tail = url.slice(m.index + m[0].length);
+  if (m[1] !== undefined) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    const width = m[1].length === m[2].length && m[1].startsWith('0') ? m[1].length : 0;
+    for (let i = a; (a <= b ? i <= b : i >= b) && out.length < BATCH_MAX; i += a <= b ? 1 : -1) {
+      expandBatch(head + String(i).padStart(width, '0') + tail, out);
+    }
+  } else {
+    const [a, b] = [m[3].charCodeAt(0), m[4].charCodeAt(0)];
+    for (let i = a; (a <= b ? i <= b : i >= b) && out.length < BATCH_MAX; i += a <= b ? 1 : -1) {
+      expandBatch(head + String.fromCharCode(i) + tail, out);
+    }
+  }
+  return out;
+}
+const expandAll = (urls) => urls.flatMap((u) => expandBatch(u)).slice(0, BATCH_MAX);
 
 function renderTorrentChips() {
   const box = $('#addTorrents');
@@ -463,10 +592,18 @@ function refreshVideoBox() {
     add.probeUrl = vids[0] || '';
     $('#videoTitle').textContent = vids.length > 1 ? t('add.videoMany', { n: vids.length }) : t('add.videoDetected');
     fillQualitySelect($('#addQuality'), null, state.settings.videoQuality);
+    $('#playlistRow').classList.add('hidden');
+    $('#addPlaylist').checked = false;
   }
   $('#btnProbe').classList.toggle('hidden', vids.length !== 1);
-  // 檔名只在單一網址時有意義
-  $('#addName').disabled = urls.length + add.torrents.length > 1;
+  const all = expandAll(urls);
+  const batch = all.length > urls.length;
+  $('#batchHint').classList.toggle('hidden', !batch);
+  if (batch) $('#batchHint').textContent = t('add.batch', { n: all.length });
+  // 檔名、雜湊值只在單一網址時有意義
+  const single = all.length + add.torrents.length === 1;
+  $('#addName').disabled = !single;
+  $('#addHash').disabled = !single || vids.length > 0 || /^magnet:/i.test(all[0] || '');
 }
 
 function openAdd({ urls = [], torrents = [] } = {}) {
@@ -478,6 +615,9 @@ function openAdd({ urls = [], torrents = [] } = {}) {
   $('#addConn').value = String(Math.min(state.settings.connections, state.engines.maxConnections || 128));
   $('#addSpeed').value = '0';
   $('#addName').value = '';
+  $('#addHash').value = '';
+  $('#addSubs').checked = Boolean(state.settings.videoSubs);
+  add.dirTouched = false;
   $('#addError').classList.add('hidden');
   renderTorrentChips();
   refreshVideoBox();
@@ -502,8 +642,12 @@ function setupAdd() {
   $('#addCancel').addEventListener('click', () => $('#addDialog').close());
   $('#addDirBrowse').addEventListener('click', async () => {
     const d = await api.pickFolder($('#addDir').value);
-    if (d) $('#addDir').value = d;
+    if (d) {
+      $('#addDir').value = d;
+      add.dirTouched = true;
+    }
   });
+  $('#addDir').addEventListener('input', () => { add.dirTouched = true; });
   $('#btnProbe').addEventListener('click', async () => {
     const btn = $('#btnProbe');
     const url = add.probeUrl;
@@ -516,6 +660,9 @@ function setupAdd() {
       $('#videoTitle').textContent = info.title;
       $('#videoTitle').title = info.title;
       fillQualitySelect($('#addQuality'), info, $('#addQuality').value);
+      const n = info.playlist?.entries.length || 0;
+      $('#playlistRow').classList.toggle('hidden', !n);
+      $('#playlistText').textContent = t('add.playlist', { n });
     } catch (err) {
       toast(t('add.probeFailed', { msg: cleanErr(err) }), true);
     } finally {
@@ -526,7 +673,7 @@ function setupAdd() {
 
   $('#addForm').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const urls = parseUrls($('#addUrls').value);
+    let urls = expandAll(parseUrls($('#addUrls').value));
     if (!urls.length && !add.torrents.length) {
       showAddError(t('add.nothing'));
       return;
@@ -536,11 +683,19 @@ function setupAdd() {
       connections: Number($('#addConn').value) || state.settings.connections,
       speedLimit: Number($('#addSpeed').value) || 0,
       quality: $('#addQuality').value,
+      subs: $('#addSubs').checked,
+      autoDir: !add.dirTouched,
     };
     const single = urls.length + add.torrents.length === 1;
     const filename = single ? $('#addName').value.trim() : '';
+    const checksum = single && !$('#addHash').disabled ? $('#addHash').value.trim() : '';
+    // 整個播放清單：把那個網址換成清單裡的每一部
+    const list = add.probed?.playlist;
+    const playlist = list && $('#addPlaylist').checked && !$('#playlistRow').classList.contains('hidden') ? list.entries : null;
+    if (playlist) urls = urls.filter((u) => u !== add.probeUrl);
     const reqs = [
-      ...urls.map((url) => ({ ...common, url, filename })),
+      ...urls.map((url) => ({ ...common, url, filename: playlist ? '' : filename, checksum })),
+      ...(playlist || []).map((e) => ({ ...common, url: e.url, kind: 'video' })),
       ...add.torrents.map((torrentPath) => ({ ...common, torrentPath })),
     ];
     const res = await api.tasks.add(reqs);
@@ -564,6 +719,30 @@ function showAddError(msg) {
 
 function cleanErr(err) {
   return String(err?.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+}
+
+// ---------- 換新網址 ----------
+
+let urlTask = null;
+function askUrl(task) {
+  urlTask = task;
+  $('#urlTaskName').textContent = task.name;
+  $('#urlInput').value = '';
+  $('#urlDialog').showModal();
+  $('#urlInput').focus();
+}
+function setupUrl() {
+  $('#urlCancel').addEventListener('click', () => $('#urlDialog').close());
+  $('#urlForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const url = $('#urlInput').value.trim();
+    const ok = urlTask && await api.tasks.updateUrl(urlTask.id, url);
+    if (!ok) {
+      toast(t('error.badUrl'), true);
+      return;
+    }
+    $('#urlDialog').close();
+  });
 }
 
 // ---------- 移除 ----------
@@ -590,18 +769,22 @@ function setupRemove() {
 function setupDrop() {
   let depth = 0;
   const overlay = $('#dropOverlay');
+  const isTask = (e) => e.dataTransfer?.types.includes(DRAG_TYPE);
   window.addEventListener('dragenter', (e) => {
+    if (isTask(e)) return;
     e.preventDefault();
     depth += 1;
     overlay.classList.remove('hidden');
   });
-  window.addEventListener('dragleave', () => {
+  window.addEventListener('dragleave', (e) => {
+    if (isTask(e)) return;
     depth -= 1;
     if (depth <= 0) { depth = 0; overlay.classList.add('hidden'); }
   });
   window.addEventListener('dragover', (e) => e.preventDefault());
   window.addEventListener('drop', (e) => {
     e.preventDefault();
+    if (isTask(e)) return;
     depth = 0;
     overlay.classList.add('hidden');
     const dt = e.dataTransfer;
@@ -643,14 +826,17 @@ async function main() {
     version: init.version,
     platform: init.platform,
     homepage: init.homepage,
+    extensions: init.extensions,
     serverPort: init.serverPort,
     update: init.update,
+    afterAll: init.afterAll || 'none',
   });
   applyTheme();
   setupNav();
   setupSettings();
   setupAdd();
   setupRemove();
+  setupUrl();
   setupDrop();
   applyI18n();
   showView('tasks');
@@ -673,6 +859,10 @@ async function main() {
     state.locale = locale;
     state.dict = dict;
     applyI18n();
+  });
+  api.onAfterAll((v) => {
+    state.afterAll = v;
+    $('#afterAll').value = v;
   });
   api.onUpdate((u) => {
     state.update = u;

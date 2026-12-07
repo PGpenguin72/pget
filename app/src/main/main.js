@@ -11,11 +11,16 @@ const { Settings, sanitize } = require('./settings');
 const { I18n } = require('./i18n');
 const { detectEngines } = require('./engines');
 const { Manager } = require('./manager');
+const { execFile } = require('node:child_process');
 const { LocalServer } = require('./server');
 const { checkForUpdate } = require('./updater');
 
 const HOMEPAGE = 'https://pget.pg72.tw';
 const REPO = 'https://github.com/PGpenguin72/pget';
+const EXTENSIONS = {
+  chrome: 'https://chromewebstore.google.com/detail/gffkakpdaiaeckkkbehghcpdnhlkpbdl',
+  firefox: 'https://addons.mozilla.org/firefox/addon/pget/',
+};
 const ASSETS = path.join(__dirname, '..', 'assets');
 const RENDERER = path.join(__dirname, '..', 'renderer');
 const MAX_TORRENT_BYTES = 20 * 1024 * 1024;
@@ -180,8 +185,129 @@ async function confirmPair(client, signal) {
   return response === 0 && !signal.aborted;
 }
 
-function addFromExtension(req) {
+// ---------- 全部下載完成後 ----------
+
+const AFTER_ALL = ['none', 'quit', 'sleep', 'shutdown'];
+let afterAll = 'none';
+let sawBusy = false;
+let afterAllRunning = false;
+
+function setAfterAll(v) {
+  afterAll = AFTER_ALL.includes(v) ? v : 'none';
+  sawBusy = false;
+  send('afterAll:update', afterAll);
+  return afterAll;
+}
+
+function powerCommand(action) {
+  const p = process.platform;
+  if (p === 'win32') {
+    return action === 'shutdown' ? ['shutdown', ['/s', '/t', '0']] : ['rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0']];
+  }
+  if (p === 'darwin') {
+    return action === 'shutdown' ? ['osascript', ['-e', 'tell application "System Events" to shut down']] : ['pmset', ['sleepnow']];
+  }
+  return ['systemctl', [action === 'shutdown' ? 'poweroff' : 'suspend']];
+}
+
+// 有任務在跑 → 等到全部結束（沒有下載中、排隊、搬移中的）再執行
+async function checkAfterAll(list) {
+  if (afterAll === 'none' || afterAllRunning) return;
+  const busy = list.some((x) => x.status === 'active' || x.status === 'queued' || x.moving || (x.dest === null && x.status === 'completed'));
+  if (busy) { sawBusy = true; return; }
+  if (!sawBusy) return;
+  const action = afterAll;
+  afterAllRunning = true;
+  try {
+    // 給使用者 60 秒反悔
+    showWindow();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 60_000);
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning',
+      title: t('afterAll.title'),
+      message: t(`afterAll.confirm.${action}`),
+      buttons: [t('afterAll.now'), t('common.cancel')],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+      signal: ac.signal,
+    });
+    clearTimeout(timer);
+    setAfterAll('none');
+    if (response === 1 && !ac.signal.aborted) return;
+    if (action === 'quit') {
+      quitting = true;
+      app.quit();
+      return;
+    }
+    manager.persist(true);
+    settings.flush();
+    const [cmd, args] = powerCommand(action);
+    execFile(cmd, args, (err) => { if (err) notify(t('afterAll.failed'), err.message); });
+  } finally {
+    afterAllRunning = false;
+  }
+}
+
+// ---------- 每次詢問存放位置 ----------
+
+// 一次只跳一個選資料夾視窗，其餘排隊
+const destQueue = [];
+let askingDest = false;
+
+// 記住每個類別上次選的資料夾
+function rememberDir(category, dir) {
+  settings.set({ recentDirs: { ...settings.get('recentDirs'), [category || 'other']: dir } });
+}
+
+function askDest(id) {
+  if (!destQueue.includes(id)) destQueue.push(id);
+  if (!askingDest) nextDest();
+}
+
+async function nextDest() {
+  const id = destQueue.shift();
+  if (!id) return;
+  askingDest = true;
+  try {
+    const task = manager.tasks.get(id);
+    if (task && task.dest === null) {
+      showWindow();
+      const fallback = manager.defaultDir(task.category);
+      const r = await dialog.showOpenDialog(win, {
+        title: t('dialog.pickDest', { name: task.name }),
+        defaultPath: settings.get('recentDirs')[task.category || 'other'] || fallback,
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      // 取消 → 放到預設下載資料夾（有開自動分類就是類別子資料夾）
+      const dir = r.canceled ? fallback : r.filePaths[0];
+      if (!r.canceled) rememberDir(task.category, dir);
+      manager.setDest(id, dir);
+    }
+  } catch (err) {
+    console.error('[dest]', err);
+  } finally {
+    askingDest = false;
+    nextDest();
+  }
+}
+
+function addTask(req) {
   const id = manager.add(req);
+  if (manager.tasks.get(id)?.dest === null) askDest(id);
+  return id;
+}
+
+function addFromExtension(req) {
+  // 同一個檔案（同檔名、同大小）沒下載完：換成新網址接著下載，不重新開始
+  const old = manager.findResumable(req);
+  if (old) {
+    manager.updateUrl(old.id, req.url, req);
+    notify(t('notify.urlUpdatedTitle'), old.name);
+    return old.id;
+  }
+  const id = addTask(req);
   if (settings.get('focusOnAdd')) {
     showWindow();
   } else {
@@ -195,7 +321,7 @@ function addFromExtension(req) {
 function handleArgv(argv) {
   for (const a of argv.slice(1)) {
     if (/^magnet:/i.test(a)) {
-      try { manager.add({ url: a, kind: 'magnet' }); } catch (e) { console.error(e); }
+      try { addTask({ url: a, kind: 'magnet' }); } catch (e) { console.error(e); }
     } else if (/\.torrent$/i.test(a) && fs.existsSync(a)) {
       try { addTorrentFile({ torrentPath: a }); } catch (e) { console.error(e); }
     }
@@ -208,7 +334,7 @@ function addTorrentFile(req) {
   const st = fs.statSync(p);
   if (!st.isFile() || st.size > MAX_TORRENT_BYTES) throw new Error(t('error.badTorrent'));
   const torrent = fs.readFileSync(p).toString('base64');
-  return manager.add({ ...req, torrent, torrentName: path.basename(p).replace(/\.torrent$/i, ''), url: '' });
+  return addTask({ ...req, torrent, torrentName: path.basename(p).replace(/\.torrent$/i, ''), url: '' });
 }
 
 // ---------- IPC ----------
@@ -218,6 +344,8 @@ function initPayload() {
     version: app.getVersion(),
     platform: process.platform,
     homepage: HOMEPAGE,
+    extensions: EXTENSIONS,
+    afterAll,
     locale: i18n.locale,
     dict: i18n.dict,
     settings: settings.publicView(),
@@ -245,8 +373,11 @@ function registerIpc() {
           quality: typeof r.quality === 'string' ? r.quality : undefined,
           kind: typeof r.kind === 'string' ? r.kind : 'auto',
           referrer: r.referrer, userAgent: r.userAgent, cookies: r.cookies,
+          checksum: typeof r.checksum === 'string' ? r.checksum : '',
+          subs: typeof r.subs === 'boolean' ? r.subs : undefined,
+          autoDir: r.autoDir === true,
         };
-        ids.push(r.torrentPath ? addTorrentFile({ ...clean, torrentPath: r.torrentPath }) : manager.add(clean));
+        ids.push(r.torrentPath ? addTorrentFile({ ...clean, torrentPath: r.torrentPath }) : addTask(clean));
       } catch (err) {
         errors.push({ url: r?.url || r?.torrentPath || '', error: err.message });
       }
@@ -278,6 +409,22 @@ function registerIpc() {
     url: String(req?.url || ''), cookies: '', userAgent: '', referrer: '',
   }));
 
+  h('tasks:updateUrl', (id, url) => manager.updateUrl(id, String(url || '').trim()));
+  h('tasks:reorder', (id, beforeId) => manager.reorder(id, beforeId));
+  h('tasks:startNow', (id) => manager.startNow(id));
+  h('app:setAfterAll', (v) => setAfterAll(v));
+  h('tasks:moveTo', async (id) => {
+    const task = manager.tasks.get(id);
+    if (!task || !('dest' in task)) return;
+    const r = await dialog.showOpenDialog(win, {
+      title: t('dialog.pickDest', { name: task.name }),
+      defaultPath: task.dest || settings.get('recentDirs')[task.category || 'other'] || manager.defaultDir(task.category),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (r.canceled) return;
+    rememberDir(task.category, r.filePaths[0]);
+    manager.setDest(id, r.filePaths[0]);
+  });
   h('dialog:pickFolder', async (current) => {
     const r = await dialog.showOpenDialog(win, {
       title: t('dialog.pickFolder'),
@@ -307,8 +454,8 @@ function registerIpc() {
   });
   h('update:check', () => runUpdateCheck(true));
   h('shell:openExternal', (url) => {
-    // 只開本專案自己的網址
-    if (typeof url === 'string' && (url.startsWith(`${HOMEPAGE}/`) || url === HOMEPAGE || url.startsWith(`${REPO}`))) {
+    // 只開本專案自己的網址與擴充功能商店頁
+    if (typeof url === 'string' && (url.startsWith(`${HOMEPAGE}/`) || url === HOMEPAGE || url.startsWith(`${REPO}`) || Object.values(EXTENSIONS).includes(url))) {
       shell.openExternal(url);
     }
   });
@@ -361,6 +508,7 @@ app.whenReady().then(async () => {
   manager.on('tasks', (list, speed) => {
     lastSpeed = speed;
     send('tasks:update', list, speed);
+    checkAfterAll(list);
   });
   manager.on('engines', (st) => send('engines:update', st));
   manager.on('completed', (task) => {
@@ -377,6 +525,7 @@ app.whenReady().then(async () => {
 
   await manager.start();
   send('engines:update', manager.engineStatus());
+  for (const task of manager.awaitingDest()) askDest(task.id);
   handleArgv(process.argv);
 
   server = new LocalServer({

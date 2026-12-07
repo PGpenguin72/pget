@@ -23,6 +23,10 @@ contextBridge.exposeInMainWorld('pget', {
     clearCompleted: invoke('tasks:clearCompleted'),
     openFile: invoke('tasks:openFile'),
     openFolder: invoke('tasks:openFolder'),
+    moveTo: invoke('tasks:moveTo'),
+    updateUrl: invoke('tasks:updateUrl'),
+    reorder: invoke('tasks:reorder'),
+    startNow: invoke('tasks:startNow'),
   },
   probeVideo: invoke('video:probe'),
   pickFolder: invoke('dialog:pickFolder'),
@@ -30,6 +34,8 @@ contextBridge.exposeInMainWorld('pget', {
   setSettings: invoke('settings:set'),
   revokeClient: invoke('settings:revoke'),
   checkUpdate: invoke('update:check'),
+  setAfterAll: invoke('app:setAfterAll'),
+  onAfterAll: on('afterAll:update'),
   openExternal: invoke('shell:openExternal'),
   // 拖放檔案取得本機路徑（Electron 32+ 不再有 File.path）
   pathForFile: (file) => {

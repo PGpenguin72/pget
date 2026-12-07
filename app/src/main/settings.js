@@ -23,6 +23,18 @@ function readJson(file, fallback) {
 
 const DEFAULTS = {
   downloadDir: '',          // 空字串 = 系統的「下載」資料夾
+  askLocation: false,       // 每次詢問存放位置（先下載到暫存資料夾，完成後再搬過去）
+  tempDir: '',              // 空字串 = 下載資料夾裡的「PGet Temp」
+  categorize: false,        // 依檔案類型放進子資料夾（影片、音樂、壓縮檔…）
+  recentDirs: {},           // 每個類別上次選的存放位置（詢問視窗的預設值）
+  scheduleOn: false,        // 只在時段內下載
+  scheduleStart: '01:00',
+  scheduleEnd: '07:00',
+  altSpeedOn: false,        // 時段限速
+  altSpeedStart: '09:00',
+  altSpeedEnd: '18:00',
+  altSpeedLimit: 1024,      // KB/s
+  videoSubs: false,         // 影片一併下載字幕
   connections: 32,          // 每個檔案的連線數（1–128）
   maxConcurrent: 3,         // 同時下載數
   speedLimit: 0,            // 全域限速 KB/s，0 = 不限
@@ -109,6 +121,15 @@ function sanitize(patch) {
   for (const [k, v] of Object.entries(patch || {})) {
     switch (k) {
       case 'downloadDir': if (typeof v === 'string' && path.isAbsolute(v)) out[k] = v; break;
+      case 'tempDir': if (v === '' || (typeof v === 'string' && path.isAbsolute(v))) out[k] = v; break;
+      case 'scheduleStart': case 'scheduleEnd': case 'altSpeedStart': case 'altSpeedEnd':
+        if (typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v)) out[k] = v; break;
+      case 'altSpeedLimit': out[k] = int(v, 0, 10_000_000); break;
+      case 'recentDirs':
+        if (v && typeof v === 'object') {
+          out[k] = Object.fromEntries(Object.entries(v).filter(([c, d]) => /^[a-z]{0,20}$/.test(c) && typeof d === 'string' && path.isAbsolute(d)));
+        }
+        break;
       case 'connections': out[k] = int(v, 1, 128); break;
       case 'maxConcurrent': out[k] = int(v, 1, 20); break;
       case 'speedLimit': out[k] = int(v, 0, 10_000_000); break;
@@ -116,7 +137,8 @@ function sanitize(patch) {
       case 'language': if (['auto', 'zh-TW', 'en', 'zh-CN', 'ja', 'ko'].includes(v)) out[k] = v; break;
       case 'videoQuality': if (typeof v === 'string' && /^(best|audio|\d{3,4})$/.test(v)) out[k] = v; break;
       case 'startAtLogin': case 'minimizeToTray': case 'checkUpdates':
-      case 'notifyOnComplete': case 'focusOnAdd':
+      case 'notifyOnComplete': case 'focusOnAdd': case 'askLocation': case 'categorize':
+      case 'scheduleOn': case 'altSpeedOn': case 'videoSubs':
         out[k] = Boolean(v); break;
       case 'pairedClients': if (Array.isArray(v)) out[k] = v; break; // 只有主程序內部會設定
       default: break;
