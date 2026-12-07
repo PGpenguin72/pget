@@ -9,6 +9,10 @@ const OUT = join(ROOT, 'public');
 const SITE = 'https://pget.pg72.tw';
 const REPO = 'https://github.com/PGpenguin72/pget';
 const EMAIL = 'developer@pg72.tw';
+const EXT = {
+  chrome: 'https://chromewebstore.google.com/detail/gffkakpdaiaeckkkbehghcpdnhlkpbdl',
+  firefox: 'https://addons.mozilla.org/firefox/addon/pget/',
+};
 const UPDATED = '2026-11-04';
 
 // 第一個是預設語言，放在網站根目錄
@@ -100,6 +104,10 @@ function home(code) {
     ['macOS', 'mac', '🍎'],
     ['Linux', 'linux', '🐧'],
   ].map(([name, k, ico]) => `      <a class="dl" href="${REPO}/releases/latest"><span>${ico}</span><b>${name}</b><small>${L.dl[k]}</small></a>`).join('\n');
+  const ext = [
+    ['Chrome／Edge', 'chrome', '🧩'],
+    ['Firefox', 'firefox', '🦊'],
+  ].map(([name, k, ico]) => `      <a class="dl" href="${EXT[k]}"><span>${ico}</span><b>${name}</b><small>${L.ext[k]}</small></a>`).join('\n');
   return `    <section class="hero">
       <h1>${L.title}</h1>
       <p class="lead">${L.lead}</p>
@@ -125,6 +133,12 @@ ${dl}
       </div>
       <p class="note">${L.dlNote}</p>
       <p class="note">Windows: free code signing provided by <a href="https://about.signpath.io">SignPath.io</a>, certificate by <a href="https://signpath.org">SignPath Foundation</a> ${t[code].signing.pending} · <a href="code-signing/">${t[code].nav.signing}</a></p>
+    </section>
+    <section id="extension">
+      <h2>${L.extTitle}</h2>
+      <div class="dls">
+${ext}
+      </div>
     </section>
     <section class="why">
       <h2>${L.whyTitle}</h2>

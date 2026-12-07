@@ -2,9 +2,9 @@
 
 This file explains every permission in `manifest.json` for Chrome Web Store, Edge Add-ons and
 addons.mozilla.org (Firefox) review. The Chrome / Edge and Firefox builds request exactly the same permissions
-(see "Firefox" at the end; the Firefox add-on is under review on addons.mozilla.org).
+(see "Firefox" at the end; the Firefox add-on is listed at https://addons.mozilla.org/firefox/addon/pget/).
 本文件說明 `manifest.json` 中每一項權限的用途，供 Chrome 線上應用程式商店、Edge 附加元件與 Firefox 附加元件（addons.mozilla.org）審核參考。
-Chrome／Edge 版與 Firefox 版要求的權限完全相同（差異見文末「Firefox」；Firefox 附加元件審核中）。
+Chrome／Edge 版與 Firefox 版要求的權限完全相同（差異見文末「Firefox」；Firefox 附加元件：<https://addons.mozilla.org/firefox/addon/pget/>）。
 
 The extension has a single purpose: hand downloads from the browser to the PGet desktop
 download manager running on the same computer. It talks **only** to `http://127.0.0.1:17890–17899`
