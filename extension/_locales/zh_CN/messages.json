@@ -62,7 +62,7 @@
     "message": "尚未配对"
   },
   "statusNotRunningHint": {
-    "message": "打开桌面版 PGet 后就会自动连上。在那之前，下载照常由浏览器处理。"
+    "message": "还没安装 PGet？先下载桌面版，打开后就会自动连接。在那之前，下载仍由浏览器处理。"
   },
   "statusNotPairedHint": {
     "message": "按“配对”后，到 PGet 窗口点允许，之后下载就会自动交给 PGet。"
@@ -220,5 +220,8 @@
   },
   "optSaved": {
     "message": "已保存"
+  },
+  "getApp": {
+    "message": "下载 PGet 桌面版"
   }
 }

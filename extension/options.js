@@ -47,6 +47,8 @@ async function refreshStatus(force = true) {
     : state === 'not_running' ? t('statusNotRunningHint') : t('statusNotPairedHint');
   pairBtn.textContent = t(state === 'connected' ? 'optRepair' : 'popupPair');
   pairBtn.disabled = state === 'not_running';
+  pairBtn.hidden = state === 'not_running';
+  $('getApp').hidden = state !== 'not_running';
   forgetBtn.disabled = state === 'not_paired';
   const { pairing } = await ext.storage.session.get('pairing');
   if (pairing) {

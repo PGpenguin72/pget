@@ -62,7 +62,7 @@
     "message": "Not paired"
   },
   "statusNotRunningHint": {
-    "message": "Start the PGet desktop app and it will connect automatically. Until then the browser handles downloads as usual."
+    "message": "Don’t have PGet yet? Download the desktop app — once it’s open, the extension connects automatically. Until then the browser handles downloads as usual."
   },
   "statusNotPairedHint": {
     "message": "Click Pair, then allow it in the PGet window. Downloads will be handed to PGet after that."
@@ -220,5 +220,8 @@
   },
   "optSaved": {
     "message": "Saved"
+  },
+  "getApp": {
+    "message": "Download PGet for desktop"
   }
 }

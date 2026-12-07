@@ -62,7 +62,7 @@
     "message": "페어링 안 됨"
   },
   "statusNotRunningHint": {
-    "message": "PGet 데스크톱 앱을 실행하면 자동으로 연결됩니다. 그 전까지는 브라우저가 평소처럼 다운로드합니다."
+    "message": "아직 PGet이 없나요? 데스크톱 앱을 내려받아 실행하면 자동으로 연결됩니다. 그 전까지는 브라우저가 평소처럼 다운로드합니다."
   },
   "statusNotPairedHint": {
     "message": "'페어링'을 누른 뒤 PGet 창에서 허용하면 이후 다운로드가 PGet으로 넘어갑니다."
@@ -220,5 +220,8 @@
   },
   "optSaved": {
     "message": "저장됨"
+  },
+  "getApp": {
+    "message": "PGet 데스크톱 앱 다운로드"
   }
 }

@@ -117,12 +117,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   box-shadow: var(--focus);
 }
 button:disabled { opacity: 0.55; cursor: default; }
-button.primary {
+a.btn { display: inline-block; text-align: center; text-decoration: none; }
+a[hidden] { display: none; }
+button.primary, .btn.primary {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-ink);
 }
-button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+button.primary:hover:not(:disabled), .btn.primary:hover { filter: brightness(1.08); }
 button.danger { color: var(--bad); }
 
 /* Toggle switch: <label class="switch"><input type="checkbox" role="switch"><span></span></label> */

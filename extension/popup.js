@@ -30,6 +30,7 @@ function setState(state, version) {
   hintEl.textContent = state === 'not_running' ? t('statusNotRunningHint')
     : state === 'not_paired' ? t('statusNotPairedHint') : '';
   pairBtn.hidden = state !== 'not_paired';
+  $('getApp').hidden = state !== 'not_running';
 }
 
 async function refresh(force = false) {

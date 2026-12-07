@@ -100,6 +100,26 @@ async function flashBadge(text, color, sticky = false) {
   } catch { /* ignore */ }
 }
 
+/** Keep a "!" on the toolbar icon until the extension is paired with the app. */
+async function syncPairBadge() {
+  if (await getToken()) {
+    await ext.action.setTitle({ title: t('actionTitle') }).catch(() => {});
+    await ext.action.setBadgeText({ text: '' }).catch(() => {});
+  } else {
+    await ext.action.setTitle({ title: t('statusNotPaired') }).catch(() => {});
+    await flashBadge('!', '#d97706', true);
+  }
+}
+
+ext.runtime.onStartup.addListener(() => { syncPairBadge(); });
+ext.runtime.onInstalled.addListener(({ reason }) => {
+  syncPairBadge();
+  if (reason === 'install') ext.runtime.openOptionsPage();
+});
+ext.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.token) syncPairBadge();
+});
+
 async function onSent(name) {
   flashBadge('✓', '#1f9d6b');
   const { notify: show } = await getSettings();
